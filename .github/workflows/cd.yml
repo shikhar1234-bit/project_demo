@@ -1,0 +1,88 @@
+name: Ingestion Contract CD
+
+on:
+  pull_request:
+    types:
+      - closed
+    branches:
+      - dev
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-contract:
+
+    if: >
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.head.repo.full_name == github.repository
+
+    runs-on: ubuntu-latest
+
+    timeout-minutes: 15
+
+    concurrency:
+      group: deployment-pr-${{ github.event.pull_request.number }}
+      cancel-in-progress: false
+
+    steps:
+
+      - name: Checkout merged repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.merge_commit_sha }}
+          persist-credentials: false
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install \
+            "psycopg[binary]>=3.2,<4" \
+            "python-dotenv>=1,<2"
+
+      - name: Display deployment information
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          SOURCE_BRANCH: ${{ github.event.pull_request.head.ref }}
+          TARGET_BRANCH: ${{ github.event.pull_request.base.ref }}
+        run: |
+          echo "Starting ingestion contract deployment"
+          echo "PR Number: $PR_NUMBER"
+          echo "Source branch: $SOURCE_BRANCH"
+          echo "Target branch: $TARGET_BRANCH"
+          echo "Original commit SHA: $PR_HEAD_SHA"
+          echo "Merge commit SHA: $MERGE_SHA"
+
+      - name: Deploy ingestion contract
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
+          DRY_RUN: "true"
+        run: |
+          set -e
+
+          if [ -z "$DATABASE_URL" ]; then
+            echo "DATABASE_URL secret is missing"
+            exit 1
+          fi
+
+          python -m scripts.deploy_contract
+
+      - name: Report successful execution
+        if: success()
+        run: |
+          echo "CD workflow completed successfully"
+
+      - name: Report failed execution
+        if: failure()
+        run: |
+          echo "CD workflow failed"
+          echo "Check deployment logs and PostgreSQL metadata"
