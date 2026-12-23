@@ -1,0 +1,41 @@
+name: Ingestion Contract CI
+
+on:
+  pull_request:
+    branches:
+      - dev
+
+permissions:
+  contents: read
+
+jobs:
+  validate-contracts:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Validate ingestion contracts
+        run: |
+          set -e
+
+          for file in contracts/*.json; do
+
+            if [ ! -f "$file" ]; then
+              echo "No contracts found"
+              exit 0
+            fi
+
+            echo "Validating $file"
+
+            python -m scripts.validate_contract "$file"
+
+          done
+
+          echo "All contracts validated successfully"
