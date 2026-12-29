@@ -1,0 +1,6 @@
+fastapi>=0.115,<1.0
+uvicorn==0.40.0
+requests==2.32.5
+python-dotenv==1.1.1
+psycopg[binary]==3.3.10
+boto3>=1.35,<2.0

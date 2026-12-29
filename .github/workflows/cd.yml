@@ -40,9 +40,8 @@ jobs:
 
       - name: Install Python dependencies
         run: |
-          python -m pip install \
-            "psycopg[binary]>=3.2,<4" \
-            "python-dotenv>=1,<2"
+          python -m pip install -r requirements.txt
+          python -m pip check
 
       - name: Display deployment information
         env:
@@ -61,6 +60,7 @@ jobs:
 
       - name: Deploy ingestion contract
         env:
+          APP_ENV: "local"
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
