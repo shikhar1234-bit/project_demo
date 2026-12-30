@@ -1,46 +1,54 @@
-import os
-import json
-import subprocess
-
 import psycopg
 
-from pathlib import Path
-from dotenv import load_dotenv
 from psycopg.types.json import Jsonb
 from psycopg.rows import dict_row
 
+from api.secrets_service import (
+    get_database_config,
+    APP_ENV
+)
 
-ROOT = Path(__file__).resolve().parents[1]
 
-load_dotenv(ROOT / ".env")
-
-
-# Establish PostgreSQL connection
+# Step 1: Establish PostgreSQL connection
 def get_connection():
 
+    config = get_database_config()
+
     return psycopg.connect(
-        os.environ["DATABASE_URL"],
+        **config,
         row_factory=dict_row,
         connect_timeout=15
     )
 
 
-# Test database connectivity
+# Step 2: Test database connectivity
 def test_connection():
+
+    query = """
+        SELECT
+            current_database() AS database_name,
+            current_user AS username,
+            version() AS database_version
+    """
 
     with get_connection() as conn:
 
         with conn.cursor() as cursor:
 
-            cursor.execute("SELECT version();")
+            cursor.execute(query)
 
             result = cursor.fetchone()
 
             print("Database connected successfully")
-            print(result["version"])
+            print("Environment:", APP_ENV)
+            print("Database:", result["database_name"])
+            print("Username:", result["username"])
+            print("Version:", result["database_version"])
+
+            return result
 
 
-# Insert ingestion contract metadata
+# Step 3: Insert ingestion contract metadata
 def insert_contract(contract, branch_name, commit_sha):
 
     query = """
@@ -105,7 +113,9 @@ def insert_contract(contract, branch_name, commit_sha):
             existing = cursor.fetchone()
 
             if existing is None:
-                raise RuntimeError("Contract lookup failed")
+                raise RuntimeError(
+                    "Contract lookup failed"
+                )
 
             if (
                 existing["contract_json"] != contract
@@ -117,7 +127,10 @@ def insert_contract(contract, branch_name, commit_sha):
                     "with different content or Git details"
                 )
 
-            print("Contract already exists. Skipping duplicate.")
+            print(
+                "Contract already exists. "
+                "Skipping duplicate."
+            )
 
             return {
                 "contract_id": existing["contract_id"],
@@ -126,7 +139,7 @@ def insert_contract(contract, branch_name, commit_sha):
             }
 
 
-# Fetch contract metadata
+# Step 4: Fetch contract metadata
 def get_contract(contract_id, version):
 
     query = """
@@ -148,7 +161,7 @@ def get_contract(contract_id, version):
             return cursor.fetchone()
 
 
-# Update PR details after GitHub PR creation
+# Step 5: Update PR details after GitHub PR creation
 def update_pr_details(
     contract_id,
     version,
@@ -189,6 +202,7 @@ def update_pr_details(
             result = cursor.fetchone()
 
             if result is None:
+
                 raise ValueError(
                     "Contract missing or no longer PENDING_PR"
                 )
@@ -196,39 +210,7 @@ def update_pr_details(
             return result
 
 
-# Local testing using the committed GitHub contract
+# Step 6: Read-only connectivity test
 if __name__ == "__main__":
 
     test_connection()
-
-    branch_name = "feature/custody_positions"
-
-    commit_sha = subprocess.check_output(
-        [
-            "git",
-            "rev-parse",
-            f"origin/{branch_name}"
-        ],
-        cwd=ROOT,
-        text=True
-    ).strip()
-
-    contract_content = subprocess.check_output(
-        [
-            "git",
-            "show",
-            f"{commit_sha}:contracts/custody.positions.json"
-        ],
-        cwd=ROOT,
-        text=True
-    )
-
-    contract = json.loads(contract_content)
-
-    result = insert_contract(
-        contract=contract,
-        branch_name=branch_name,
-        commit_sha=commit_sha
-    )
-
-    print(result)
