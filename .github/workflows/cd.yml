@@ -1,88 +1,112 @@
 name: Ingestion Contract CD
-
 on:
-  pull_request:
-    types:
-      - closed
-    branches:
-      - dev
+  push:
+    branches: [dev]
 
 permissions:
+  pull-requests: read
   contents: read
+  id-token: write
 
 jobs:
   deploy-contract:
-
-    if: >
-      github.event.pull_request.merged == true &&
-      github.event.pull_request.head.repo.full_name == github.repository
-
     runs-on: ubuntu-latest
-
-    timeout-minutes: 15
-
+    timeout-minutes: 18
     concurrency:
-      group: deployment-pr-${{ github.event.pull_request.number }}
+      group: ingestion-dev-${{ github.sha }}
       cancel-in-progress: false
-
+    env:
+      AWS_REGION: ap-south-1
+      AWS_PAGER: ""
+      INSTANCE_ID: ${{ vars.INGESTION_INSTANCE_ID }}
     steps:
-
-      - name: Checkout merged repository
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.pull_request.merge_commit_sha }}
-          persist-credentials: false
-
-      - name: Setup Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Install Python dependencies
-        run: |
-          python -m pip install -r requirements.txt
-          python -m pip check
-
-      - name: Display deployment information
+      - name: Match dev commit to merged PR
+        id: pr
         env:
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-          SOURCE_BRANCH: ${{ github.event.pull_request.head.ref }}
-          TARGET_BRANCH: ${{ github.event.pull_request.base.ref }}
+          GH_TOKEN: ${{ github.token }}
         run: |
-          echo "Starting ingestion contract deployment"
-          echo "PR Number: $PR_NUMBER"
-          echo "Source branch: $SOURCE_BRANCH"
-          echo "Target branch: $TARGET_BRANCH"
-          echo "Original commit SHA: $PR_HEAD_SHA"
-          echo "Merge commit SHA: $MERGE_SHA"
-
-      - name: Deploy ingestion contract
-        env:
-          APP_ENV: "local"
-          DATABASE_URL: ${{ secrets.DATABASE_URL }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          MERGE_SHA: ${{ github.event.pull_request.merge_commit_sha }}
-          DRY_RUN: "true"
-        run: |
-          set -e
-
-          if [ -z "$DATABASE_URL" ]; then
-            echo "DATABASE_URL secret is missing"
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY/pulls"
+          matches=$(gh api --paginate "$api?state=closed&base=dev&sort=updated&direction=desc&per_page=100" |
+            jq -sc --arg sha "$GITHUB_SHA" '[.[][] | select(.merged_at != null and .merge_commit_sha == $sha)]')
+          if [[ $(jq length <<<"$matches") != 1 ]]; then
+            echo "::error::Expected one merged PR for this commit. Check the merge and retry."
             exit 1
           fi
+          number=$(jq -r '.[0].number' <<<"$matches")
+          head=$(jq -r '.[0].head.sha' <<<"$matches")
+          [[ $number =~ ^[1-9][0-9]*$ && $head =~ ^[a-f0-9]{40}$ ]]
+          [[ $(jq -r '.[0].head.repo.full_name' <<<"$matches") == "$GITHUB_REPOSITORY" ]]
+          files=$(gh api --paginate "$api/$number/files?per_page=100" |
+            jq -sc '[.[][] | select(.filename | test("^(contracts|migrations)/")) | .filename]')
+          echo "number=$number" >> "$GITHUB_OUTPUT"
+          echo "head=$head" >> "$GITHUB_OUTPUT"
+          if [[ $(jq length <<<"$files") == 0 ]]; then
+            echo "PR #$number has no contract changes. Only testing AWS authentication."
+            exit 0
+          fi
+          jq -e 'length == 2 and any(.[]; startswith("contracts/") and endswith(".json")) and any(.[]; startswith("migrations/") and endswith(".sql"))' <<<"$files" >/dev/null || {
+            echo "::error::Expected one contract JSON and one SQL migration per PR."
+            exit 1
+          }
+          echo "deploy=true" >> "$GITHUB_OUTPUT"
 
-          python -m scripts.deploy_contract
-
-      - name: Report successful execution
-        if: success()
+      - name: Show only the GitHub OIDC subject for IAM verification
         run: |
-          echo "CD workflow completed successfully"
+          python3 - <<'PY'
+          import os, urllib.request, json, base64
+          url = os.environ["ACTIONS_ID_TOKEN_REQUEST_URL"] + "&audience=sts.amazonaws.com"
+          req = urllib.request.Request(url, headers={"Authorization": "Bearer " + os.environ["ACTIONS_ID_TOKEN_REQUEST_TOKEN"]})
+          with urllib.request.urlopen(req, timeout=15) as response:
+              payload = json.load(response)["value"].split(".")[1]
+          print("OIDC subject:", json.loads(base64.urlsafe_b64decode(payload + "==="))["sub"])
+          PY
 
-      - name: Report failed execution
-        if: failure()
+      - name: Authenticate to AWS
+        uses: aws-actions/configure-aws-credentials@v6.3.3
+        with:
+          role-to-assume: ${{ vars.INGESTION_ROLE_ARN }}
+          aws-region: ap-south-1
+          role-session-name: ingestion-${{ github.run_id }}
+          retry-max-attempts: 3
+
+      - name: Verify AWS session
+        run: aws sts get-caller-identity --query Arn --output text
+
+      - name: Run dry deployment on EC2 and wait for result
+        if: steps.pr.outputs.deploy == 'true'
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+          HEAD_SHA: ${{ steps.pr.outputs.head }}
         run: |
-          echo "CD workflow failed"
-          echo "Check deployment logs and PostgreSQL metadata"
+          set -euo pipefail
+          [[ $INSTANCE_ID =~ ^i-[0-9a-f]+$ ]]
+          args=$(jq -nc --arg n "$PR_NUMBER" --arg h "$HEAD_SHA" --arg m "$GITHUB_SHA" \
+            '{PRNumber:[$n],HeadSHA:[$h],MergeSHA:[$m]}')
+          cmd=$(aws ssm send-command --document-name IngestionDeployContract \
+            --instance-ids "$INSTANCE_ID" --parameters "$args" --timeout-seconds 120 \
+            --query Command.CommandId --output text)
+          echo "PR #$PR_NUMBER | SSM command $cmd"
+          for i in {1..150}; do
+            sleep 5
+            if ! result=$(aws ssm get-command-invocation --command-id "$cmd" \
+              --instance-id "$INSTANCE_ID" --output json 2>ssm-error.txt); then
+              if grep -q InvocationDoesNotExist ssm-error.txt; then continue; fi
+              cat ssm-error.txt >&2
+              exit 1
+            fi
+            status=$(jq -r '.Status' <<<"$result")
+            case "$status" in
+              Pending|InProgress|Delayed) continue ;;
+              Success)
+                jq -e --arg n "$PR_NUMBER" '.ResponseCode == 0 and (.StandardOutputContent | contains("PR " + $n + ": ") and contains("DRY_RUN_SUCCESS"))' <<<"$result" >/dev/null || {
+                  echo "::error::Missing RDS dry-run confirmation."
+                  exit 1
+                }
+                echo "PR #$PR_NUMBER DRY_RUN_SUCCESS confirmed in RDS"
+                exit 0 ;;
+              *) echo "::error::SSM $status. Inspect command $cmd in AWS Run Command."; exit 1 ;;
+            esac
+          done
+          echo "::error::Timed out waiting for $cmd"
+          exit 1
