@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 
 from api.database_service import get_connection
-from api.databricks_service import execute_sql_file
+from api.databricks_service import execute_sql_file, DeploymentError
 from scripts.validate_contract import validate_contract
 
 
@@ -149,16 +149,18 @@ def deploy_contract(pr_number, head_sha, merge_sha):
         return
 
     # Allow initial execution and retries
+    # (CREATE TABLE IF NOT EXISTS is safe to re-run after a partial deploy)
     if current_status not in (
         "PENDING_APPROVAL",
-        "FAILED"
+        "FAILED",
+        "PARTIALLY_DEPLOYED"
     ):
 
         raise ValueError(
             f"Unexpected deployment status: {current_status}"
         )
 
-    # Claim deployment
+    # Claim deployment: DEPLOYING = in progress in PostgreSQL
     update_deployment_status(
         contract_id,
         version,
@@ -204,39 +206,36 @@ def deploy_contract(pr_number, head_sha, merge_sha):
             "Contract metadata verified successfully"
         )
 
-        # Execute the CI-validated SQL on the Databricks SQL warehouse
+        # Execute the CI-validated SQL on the Databricks SQL warehouse.
+        # Returns only when EVERY table was created and verified.
         result = execute_sql_file(ROOT / ddl_path)
 
-        if result.get("status") != "SUCCESS":
+    except DeploymentError as error:
 
-            raise RuntimeError(
-                "Databricks execution failed"
-            )
+        logger.exception("Databricks execution failed")
 
-        logger.info(
-            "Databricks statement IDs: %s",
-            result["statement_ids"]
+        # Some tables exist, some do not
+        failed_status = (
+            "PARTIALLY_DEPLOYED" if error.created_tables else "FAILED"
         )
 
-        # READY = SQL really ran, DRY_RUN_SUCCESS = only logged
-        final_status = (
-            "DRY_RUN_SUCCESS" if result["dry_run"] else "READY"
+        logger.error(
+            "Tables created before the failure: %s",
+            error.created_tables
         )
 
         update_deployment_status(
             contract_id,
             version,
-            final_status,
+            failed_status,
             "DEPLOYING"
         )
 
-        logger.info(
-            "Deployment completed with status %s",
-            final_status
-        )
+        raise
 
     except Exception:
 
+        # Validation or config error: nothing was created in Databricks
         logger.exception("Deployment failed")
 
         update_deployment_status(
@@ -247,6 +246,26 @@ def deploy_contract(pr_number, head_sha, merge_sha):
         )
 
         raise
+
+    # Reached only after all Iceberg tables exist:
+    # READY = tables created, DRY_RUN_SUCCESS = SQL only logged
+    final_status = (
+        "DRY_RUN_SUCCESS" if result["dry_run"] else "READY"
+    )
+
+    logger.info("Tables created: %s", result["created_tables"])
+
+    update_deployment_status(
+        contract_id,
+        version,
+        final_status,
+        "DEPLOYING"
+    )
+
+    logger.info(
+        "Deployment completed with status %s",
+        final_status
+    )
 
 
 # Step 4: Command-line execution

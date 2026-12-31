@@ -1,4 +1,5 @@
 import os
+import re
 import time
 import logging
 
@@ -18,6 +19,27 @@ STATEMENTS_API = "/api/2.0/sql/statements"
 
 POLL_SECONDS = 5
 MAX_WAIT_SECONDS = 600
+
+# Where the Iceberg tables are created (the SQL file itself is never changed)
+TARGET_CATALOG = os.getenv("TARGET_CATALOG", "statestreet_poc_s3")
+TARGET_SCHEMA = os.getenv("TARGET_SCHEMA", "iceberg_bronze")
+
+# Matches the table name of the generated DDL:
+# CREATE TABLE IF NOT EXISTS `catalog`.`schema`.`table`
+CREATE_TABLE_PATTERN = re.compile(
+    r"^CREATE TABLE IF NOT EXISTS "
+    r"`([A-Za-z0-9_]+)`\.`([A-Za-z0-9_]+)`\.`([A-Za-z0-9_]+)`"
+)
+
+
+# Raised when execution stops; tells the caller how many tables were created
+class DeploymentError(Exception):
+
+    def __init__(self, message, created_tables):
+
+        super().__init__(message)
+
+        self.created_tables = created_tables
 
 
 # Step 1: Split a .sql file into single statements
@@ -107,7 +129,61 @@ def execute_statement(statement, config):
     return statement_id
 
 
-# Step 3: Run every statement of the CI-validated SQL file
+# Step 3: Point a CI statement at the target catalog/schema
+def retarget_statement(statement):
+
+    match = CREATE_TABLE_PATTERN.match(statement)
+
+    # Only the generated CREATE TABLE statements are allowed
+    if match is None:
+
+        raise ValueError(
+            "Only 'CREATE TABLE IF NOT EXISTS `c`.`s`.`t`' "
+            f"is allowed, got: {statement[:80]}"
+        )
+
+    _, source_schema, source_table = match.groups()
+
+    # One target schema holds raw, bronze and quarantine tables,
+    # so the source schema becomes part of the table name
+    target_table = (
+        f"{TARGET_CATALOG}.{TARGET_SCHEMA}."
+        f"{source_schema}_{source_table}"
+    )
+
+    quoted = "`" + target_table.replace(".", "`.`") + "`"
+
+    # Only the table name changes; columns and USING ICEBERG stay as in CI
+    return (
+        target_table,
+        "CREATE TABLE IF NOT EXISTS " + quoted + statement[match.end():]
+    )
+
+
+# Step 4: Confirm the table really exists in Unity Catalog
+def verify_table(target_table, config):
+
+    response = requests.get(
+        config["host"].rstrip("/")
+        + f"/api/2.1/unity-catalog/tables/{target_table}",
+        headers={"Authorization": f"Bearer {config['token']}"},
+        timeout=60
+    )
+
+    if response.status_code != 200:
+
+        raise RuntimeError(
+            f"Table {target_table} not found after CREATE"
+        )
+
+    logger.info(
+        "Verified table %s (format %s)",
+        target_table,
+        response.json().get("data_source_format")
+    )
+
+
+# Step 5: Run every statement of the CI-validated SQL file
 def execute_sql_file(ddl_path):
 
     with open(ddl_path, "r", encoding="utf-8") as file:
@@ -118,43 +194,65 @@ def execute_sql_file(ddl_path):
 
         raise ValueError(f"No SQL statements found in {ddl_path}")
 
+    # Check and retarget ALL statements before running ANY of them
+    plan = [retarget_statement(statement) for statement in statements]
+
+    target_tables = [target_table for target_table, _ in plan]
+
+    if len(set(target_tables)) != len(target_tables):
+
+        raise ValueError(f"Duplicate target tables: {target_tables}")
+
     logger.info(
-        "Found %s SQL statements in %s",
-        len(statements),
-        ddl_path
+        "Found %s SQL statements in %s, targets: %s",
+        len(plan),
+        ddl_path,
+        target_tables
     )
 
     if DRY_RUN:
 
-        for statement in statements:
+        for _, statement in plan:
 
             logger.info("DRY RUN, not executed:\n%s", statement)
 
         return {
             "status": "SUCCESS",
             "dry_run": True,
-            "statement_ids": []
+            "created_tables": []
         }
 
     config = get_databricks_config()
 
-    statement_ids = []
+    created_tables = []
 
     # Run in file order and stop at the first failure
-    for number, statement in enumerate(statements, start=1):
+    for number, (target_table, statement) in enumerate(plan, start=1):
 
         logger.info(
-            "Executing statement %s of %s",
+            "Executing statement %s of %s: %s",
             number,
-            len(statements)
+            len(plan),
+            target_table
         )
 
-        statement_ids.append(
+        try:
+
             execute_statement(statement, config)
-        )
+
+            verify_table(target_table, config)
+
+        except Exception as error:
+
+            raise DeploymentError(
+                f"Failed on {target_table}: {error}",
+                created_tables
+            ) from error
+
+        created_tables.append(target_table)
 
     return {
         "status": "SUCCESS",
         "dry_run": False,
-        "statement_ids": statement_ids
+        "created_tables": created_tables
     }
