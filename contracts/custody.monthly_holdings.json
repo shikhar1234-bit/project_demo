@@ -1,0 +1,122 @@
+{
+    "spec_version": "1.0",
+    "id": "custody.monthly_holdings",
+    "version": "1.0.0",
+    "status": "active",
+    "engine": "databricks",
+    "ownership": {
+        "contact": "custody-team@example.org"
+    },
+    "source": {
+        "origin": {
+            "system": "vendor_x",
+            "schema": "custody",
+            "table": "monthly_holdings"
+        },
+        "current": {
+            "type": "s3",
+            "load": "full",
+            "connection": "landing_s3",
+            "config": {
+                "path": "custody/monthly_holdings/",
+                "file_pattern": "monthly_holdings_*.csv",
+                "version_pattern": "_v(\\d+)\\.csv$",
+                "format": "csv",
+                "header": true
+            }
+        }
+    },
+    "source_schema": {
+        "columns": [
+            {
+                "name": "account_id",
+                "type": "STRING",
+                "required": true
+            },
+            {
+                "name": "security_id",
+                "type": "STRING",
+                "required": true
+            },
+            {
+                "name": "quantity",
+                "type": "DECIMAL(18,4)",
+                "required": true
+            },
+            {
+                "name": "as_of_date",
+                "type": "DATE",
+                "required": true
+            },
+            {
+                "name": "file_version",
+                "type": "INT",
+                "required": true,
+                "location": "transport"
+            }
+        ]
+    },
+    "curated_schema": {
+        "columns": [
+            {
+                "name": "account_id",
+                "type": "STRING",
+                "from": [
+                    "account_id"
+                ]
+            },
+            {
+                "name": "security_id",
+                "type": "STRING",
+                "from": [
+                    "security_id"
+                ]
+            },
+            {
+                "name": "quantity",
+                "type": "DECIMAL(18,4)",
+                "from": [
+                    "quantity"
+                ]
+            },
+            {
+                "name": "as_of_date",
+                "type": "DATE",
+                "from": [
+                    "as_of_date"
+                ]
+            },
+            {
+                "name": "file_version",
+                "type": "INT",
+                "from": [
+                    "file_version"
+                ]
+            }
+        ]
+    },
+    "quality": {
+        "stage": "curated",
+        "rules": [],
+        "quarantine_limit": {
+            "max_percent": 1,
+            "on_breach": "fail"
+        }
+    },
+    "write": {
+        "stage": "curated",
+        "type": "overwrite",
+        "config": {}
+    },
+    "targets": [
+        {
+            "stage": "curated",
+            "type": "databricks_iceberg",
+            "table": "custody.custody_bronze.monthly_holdings",
+            "config": {}
+        }
+    ],
+    "run": {
+        "group": "custody_files_monthly"
+    }
+}
