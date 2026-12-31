@@ -73,7 +73,7 @@ jobs:
       - name: Verify AWS session
         run: aws sts get-caller-identity --query Arn --output text
 
-      - name: Run dry deployment on EC2 and wait for result
+      - name: Run deployment on EC2 (executes SQL on Databricks SQL warehouse)
         if: steps.pr.outputs.deploy == 'true'
         env:
           PR_NUMBER: ${{ steps.pr.outputs.number }}
@@ -99,11 +99,14 @@ jobs:
             case "$status" in
               Pending|InProgress|Delayed) continue ;;
               Success)
-                jq -e --arg n "$PR_NUMBER" '.ResponseCode == 0 and (.StandardOutputContent | contains("PR " + $n + ": ") and contains("DRY_RUN_SUCCESS"))' <<<"$result" >/dev/null || {
-                  echo "::error::Missing RDS dry-run confirmation."
+                # READY = SQL executed on Databricks, DRY_RUN_SUCCESS = DRY_RUN=true on EC2
+                final=$(jq -r --arg n "$PR_NUMBER" '.StandardOutputContent | capture("PR " + $n + ": (?<s>READY|DRY_RUN_SUCCESS)").s // empty' <<<"$result")
+                if [[ $(jq -r '.ResponseCode' <<<"$result") != 0 || -z $final ]]; then
+                  echo "::error::Missing RDS deployment confirmation."
+                  jq -r '.StandardOutputContent, .StandardErrorContent' <<<"$result"
                   exit 1
-                }
-                echo "PR #$PR_NUMBER DRY_RUN_SUCCESS confirmed in RDS"
+                fi
+                echo "PR #$PR_NUMBER $final confirmed in RDS"
                 exit 0 ;;
               *) echo "::error::SSM $status. Inspect command $cmd in AWS Run Command."; exit 1 ;;
             esac

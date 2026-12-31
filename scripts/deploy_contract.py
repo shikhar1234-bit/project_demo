@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 
 from api.database_service import get_connection
-from api.databricks_service import trigger_databricks_job
+from api.databricks_service import execute_sql_file
 from scripts.validate_contract import validate_contract
 
 
@@ -158,7 +158,7 @@ def deploy_contract(pr_number, head_sha, merge_sha):
             f"Unexpected deployment status: {current_status}"
         )
 
-    # Claim deployment
+    # Claim deployment: DEPLOYING = in progress in PostgreSQL
     update_deployment_status(
         contract_id,
         version,
@@ -204,47 +204,13 @@ def deploy_contract(pr_number, head_sha, merge_sha):
             "Contract metadata verified successfully"
         )
 
-        # Invoke Databricks integration
-        result = trigger_databricks_job(
-            contract_id=contract_id,
-            version=version,
-            contract_path=contract_path,
-            ddl_path=ddl_path,
-            commit_sha=merge_sha
-        )
-
-        logger.info(
-            "Databricks run ID: %s",
-            result["run_id"]
-        )
-
-        if result.get("status") != "SUCCESS":
-
-            raise RuntimeError(
-                "Databricks execution failed"
-            )
-
-        # Only mock deployment is supported currently
-        if result.get("dry_run") is not True:
-
-            raise RuntimeError(
-                "Live deployment verification "
-                "is not implemented"
-            )
-
-        update_deployment_status(
-            contract_id,
-            version,
-            "DRY_RUN_SUCCESS",
-            "DEPLOYING"
-        )
-
-        logger.info(
-            "Dry-run deployment completed successfully"
-        )
+        # Execute the approved SQL on the Databricks SQL warehouse.
+        # Returns only when EVERY statement SUCCEEDED in Databricks.
+        result = execute_sql_file(ROOT / ddl_path)
 
     except Exception:
 
+        # Validation, config or Databricks error
         logger.exception("Deployment failed")
 
         update_deployment_status(
@@ -255,6 +221,26 @@ def deploy_contract(pr_number, head_sha, merge_sha):
         )
 
         raise
+
+    # Reached only after the DDL ran successfully in Databricks:
+    # READY = executed, DRY_RUN_SUCCESS = SQL only logged
+    final_status = (
+        "DRY_RUN_SUCCESS" if result["dry_run"] else "READY"
+    )
+
+    logger.info("Databricks statement IDs: %s", result["statement_ids"])
+
+    update_deployment_status(
+        contract_id,
+        version,
+        final_status,
+        "DEPLOYING"
+    )
+
+    logger.info(
+        "Deployment completed with status %s",
+        final_status
+    )
 
 
 # Step 4: Command-line execution
