@@ -93,6 +93,34 @@ def get_github_config():
     return config
 
 
+def get_databricks_config():
+
+    if APP_ENV == "aws":
+
+        secret = get_aws_secret(
+            "ingestion/dev/databricks"
+        )
+
+    else:
+
+        secret = os.environ
+
+    config = {
+        "host": secret.get("DATABRICKS_HOST"),
+        "token": secret.get("DATABRICKS_TOKEN"),
+        "warehouse_id": secret.get("DATABRICKS_WAREHOUSE_ID")
+    }
+
+    for key, value in config.items():
+
+        if not value:
+            raise ValueError(
+                f"Missing Databricks configuration: {key}"
+            )
+
+    return config
+
+
 def get_database_config():
 
     if APP_ENV == "aws":

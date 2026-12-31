@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 
 from api.database_service import get_connection
-from api.databricks_service import trigger_databricks_job
+from api.databricks_service import execute_sql_file
 from scripts.validate_contract import validate_contract
 
 
@@ -204,19 +204,8 @@ def deploy_contract(pr_number, head_sha, merge_sha):
             "Contract metadata verified successfully"
         )
 
-        # Invoke Databricks integration
-        result = trigger_databricks_job(
-            contract_id=contract_id,
-            version=version,
-            contract_path=contract_path,
-            ddl_path=ddl_path,
-            commit_sha=merge_sha
-        )
-
-        logger.info(
-            "Databricks run ID: %s",
-            result["run_id"]
-        )
+        # Execute the CI-validated SQL on the Databricks SQL warehouse
+        result = execute_sql_file(ROOT / ddl_path)
 
         if result.get("status") != "SUCCESS":
 
@@ -224,23 +213,26 @@ def deploy_contract(pr_number, head_sha, merge_sha):
                 "Databricks execution failed"
             )
 
-        # Only mock deployment is supported currently
-        if result.get("dry_run") is not True:
+        logger.info(
+            "Databricks statement IDs: %s",
+            result["statement_ids"]
+        )
 
-            raise RuntimeError(
-                "Live deployment verification "
-                "is not implemented"
-            )
+        # READY = SQL really ran, DRY_RUN_SUCCESS = only logged
+        final_status = (
+            "DRY_RUN_SUCCESS" if result["dry_run"] else "READY"
+        )
 
         update_deployment_status(
             contract_id,
             version,
-            "DRY_RUN_SUCCESS",
+            final_status,
             "DEPLOYING"
         )
 
         logger.info(
-            "Dry-run deployment completed successfully"
+            "Deployment completed with status %s",
+            final_status
         )
 
     except Exception:
