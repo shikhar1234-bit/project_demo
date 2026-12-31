@@ -6,7 +6,7 @@ import logging
 from pathlib import Path
 
 from api.database_service import get_connection
-from api.databricks_service import execute_sql_file, DeploymentError
+from api.databricks_service import execute_sql_file
 from scripts.validate_contract import validate_contract
 
 
@@ -149,11 +149,9 @@ def deploy_contract(pr_number, head_sha, merge_sha):
         return
 
     # Allow initial execution and retries
-    # (CREATE TABLE IF NOT EXISTS is safe to re-run after a partial deploy)
     if current_status not in (
         "PENDING_APPROVAL",
-        "FAILED",
-        "PARTIALLY_DEPLOYED"
+        "FAILED"
     ):
 
         raise ValueError(
@@ -206,36 +204,13 @@ def deploy_contract(pr_number, head_sha, merge_sha):
             "Contract metadata verified successfully"
         )
 
-        # Execute the CI-validated SQL on the Databricks SQL warehouse.
-        # Returns only when EVERY table was created and verified.
+        # Execute the approved SQL on the Databricks SQL warehouse.
+        # Returns only when EVERY statement SUCCEEDED in Databricks.
         result = execute_sql_file(ROOT / ddl_path)
-
-    except DeploymentError as error:
-
-        logger.exception("Databricks execution failed")
-
-        # Some tables exist, some do not
-        failed_status = (
-            "PARTIALLY_DEPLOYED" if error.created_tables else "FAILED"
-        )
-
-        logger.error(
-            "Tables created before the failure: %s",
-            error.created_tables
-        )
-
-        update_deployment_status(
-            contract_id,
-            version,
-            failed_status,
-            "DEPLOYING"
-        )
-
-        raise
 
     except Exception:
 
-        # Validation or config error: nothing was created in Databricks
+        # Validation, config or Databricks error
         logger.exception("Deployment failed")
 
         update_deployment_status(
@@ -247,13 +222,13 @@ def deploy_contract(pr_number, head_sha, merge_sha):
 
         raise
 
-    # Reached only after all Iceberg tables exist:
-    # READY = tables created, DRY_RUN_SUCCESS = SQL only logged
+    # Reached only after the DDL ran successfully in Databricks:
+    # READY = executed, DRY_RUN_SUCCESS = SQL only logged
     final_status = (
         "DRY_RUN_SUCCESS" if result["dry_run"] else "READY"
     )
 
-    logger.info("Tables created: %s", result["created_tables"])
+    logger.info("Databricks statement IDs: %s", result["statement_ids"])
 
     update_deployment_status(
         contract_id,

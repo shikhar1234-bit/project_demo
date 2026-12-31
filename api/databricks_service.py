@@ -20,26 +20,14 @@ STATEMENTS_API = "/api/2.0/sql/statements"
 POLL_SECONDS = 5
 MAX_WAIT_SECONDS = 600
 
-# Where the Iceberg tables are created (the SQL file itself is never changed)
+# Where the Iceberg tables live (the SQL file itself is never changed)
 TARGET_CATALOG = os.getenv("TARGET_CATALOG", "statestreet_poc_s3")
 TARGET_SCHEMA = os.getenv("TARGET_SCHEMA", "iceberg_bronze")
 
-# Matches the table name of the generated DDL:
-# CREATE TABLE IF NOT EXISTS `catalog`.`schema`.`table`
-CREATE_TABLE_PATTERN = re.compile(
-    r"^CREATE TABLE IF NOT EXISTS "
+# Any fully qualified table name in the DDL: `catalog`.`schema`.`table`
+TABLE_NAME_PATTERN = re.compile(
     r"`([A-Za-z0-9_]+)`\.`([A-Za-z0-9_]+)`\.`([A-Za-z0-9_]+)`"
 )
-
-
-# Raised when execution stops; tells the caller how many tables were created
-class DeploymentError(Exception):
-
-    def __init__(self, message, created_tables):
-
-        super().__init__(message)
-
-        self.created_tables = created_tables
 
 
 # Step 1: Split a .sql file into single statements
@@ -54,13 +42,36 @@ def split_sql_statements(sql_text):
     ]
 
 
-# Step 2: Run one statement and wait until it finishes
-def execute_statement(statement, config):
+# Step 2: Log in as the service principal (OAuth M2M), token valid ~1 hour
+def get_access_token(config):
+
+    response = requests.post(
+        config["host"].rstrip("/") + "/oidc/v1/token",
+        auth=(config["client_id"], config["client_secret"]),
+        data={
+            "grant_type": "client_credentials",
+            "scope": "all-apis"
+        },
+        timeout=60
+    )
+
+    if response.status_code != 200:
+
+        raise RuntimeError(
+            "Service principal login failed "
+            f"(HTTP {response.status_code}): check client ID/secret"
+        )
+
+    return response.json()["access_token"]
+
+
+# Step 3: Run one statement and wait until it finishes
+def execute_statement(statement, config, token):
 
     url = config["host"].rstrip("/") + STATEMENTS_API
 
     headers = {
-        "Authorization": f"Bearer {config['token']}"
+        "Authorization": f"Bearer {token}"
     }
 
     # Submit the statement; Databricks waits up to 30s before replying
@@ -70,13 +81,21 @@ def execute_statement(statement, config):
         json={
             "warehouse_id": config["warehouse_id"],
             "statement": statement,
+            # Unqualified table names also land in the target schema
+            "catalog": TARGET_CATALOG,
+            "schema": TARGET_SCHEMA,
             "wait_timeout": "30s",
             "on_wait_timeout": "CONTINUE"
         },
         timeout=60
     )
 
-    response.raise_for_status()
+    # 401/403 = login or warehouse permission problem (Databricks side)
+    if response.status_code != 200:
+
+        raise RuntimeError(
+            f"Statement API HTTP {response.status_code}: {response.text}"
+        )
 
     result = response.json()
 
@@ -129,61 +148,22 @@ def execute_statement(statement, config):
     return statement_id
 
 
-# Step 3: Point a CI statement at the target catalog/schema
+# Step 4: Point every table name in a statement at the target schema
 def retarget_statement(statement):
 
-    match = CREATE_TABLE_PATTERN.match(statement)
-
-    # Only the generated CREATE TABLE statements are allowed
-    if match is None:
-
-        raise ValueError(
-            "Only 'CREATE TABLE IF NOT EXISTS `c`.`s`.`t`' "
-            f"is allowed, got: {statement[:80]}"
-        )
-
-    _, source_schema, source_table = match.groups()
-
-    # One target schema holds raw, bronze and quarantine tables,
-    # so the source schema becomes part of the table name
-    target_table = (
-        f"{TARGET_CATALOG}.{TARGET_SCHEMA}."
-        f"{source_schema}_{source_table}"
-    )
-
-    quoted = "`" + target_table.replace(".", "`.`") + "`"
-
-    # Only the table name changes; columns and USING ICEBERG stay as in CI
-    return (
-        target_table,
-        "CREATE TABLE IF NOT EXISTS " + quoted + statement[match.end():]
+    # `custody`.`custody_bronze_raw`.`aws_positions` ->
+    # `statestreet_poc_s3`.`iceberg_bronze`.`custody_bronze_raw_aws_positions`
+    # Works the same for CREATE, ALTER, DROP, ...; nothing else changes
+    return TABLE_NAME_PATTERN.sub(
+        lambda m: (
+            f"`{TARGET_CATALOG}`.`{TARGET_SCHEMA}`."
+            f"`{m.group(2)}_{m.group(3)}`"
+        ),
+        statement
     )
 
 
-# Step 4: Confirm the table really exists in Unity Catalog
-def verify_table(target_table, config):
-
-    response = requests.get(
-        config["host"].rstrip("/")
-        + f"/api/2.1/unity-catalog/tables/{target_table}",
-        headers={"Authorization": f"Bearer {config['token']}"},
-        timeout=60
-    )
-
-    if response.status_code != 200:
-
-        raise RuntimeError(
-            f"Table {target_table} not found after CREATE"
-        )
-
-    logger.info(
-        "Verified table %s (format %s)",
-        target_table,
-        response.json().get("data_source_format")
-    )
-
-
-# Step 5: Run every statement of the CI-validated SQL file
+# Step 5: Run every statement of the approved SQL file, as it is
 def execute_sql_file(ddl_path):
 
     with open(ddl_path, "r", encoding="utf-8") as file:
@@ -194,65 +174,48 @@ def execute_sql_file(ddl_path):
 
         raise ValueError(f"No SQL statements found in {ddl_path}")
 
-    # Check and retarget ALL statements before running ANY of them
-    plan = [retarget_statement(statement) for statement in statements]
-
-    target_tables = [target_table for target_table, _ in plan]
-
-    if len(set(target_tables)) != len(target_tables):
-
-        raise ValueError(f"Duplicate target tables: {target_tables}")
+    statements = [retarget_statement(s) for s in statements]
 
     logger.info(
-        "Found %s SQL statements in %s, targets: %s",
-        len(plan),
-        ddl_path,
-        target_tables
+        "Found %s SQL statements in %s",
+        len(statements),
+        ddl_path
     )
 
     if DRY_RUN:
 
-        for _, statement in plan:
+        for statement in statements:
 
             logger.info("DRY RUN, not executed:\n%s", statement)
 
         return {
             "status": "SUCCESS",
             "dry_run": True,
-            "created_tables": []
+            "statement_ids": []
         }
 
     config = get_databricks_config()
 
-    created_tables = []
+    token = get_access_token(config)
 
-    # Run in file order and stop at the first failure
-    for number, (target_table, statement) in enumerate(plan, start=1):
+    statement_ids = []
+
+    # Run in file order; the first failure raises and stops the rest
+    for number, statement in enumerate(statements, start=1):
 
         logger.info(
-            "Executing statement %s of %s: %s",
+            "Executing statement %s of %s:\n%s",
             number,
-            len(plan),
-            target_table
+            len(statements),
+            statement
         )
 
-        try:
-
-            execute_statement(statement, config)
-
-            verify_table(target_table, config)
-
-        except Exception as error:
-
-            raise DeploymentError(
-                f"Failed on {target_table}: {error}",
-                created_tables
-            ) from error
-
-        created_tables.append(target_table)
+        statement_ids.append(
+            execute_statement(statement, config, token)
+        )
 
     return {
         "status": "SUCCESS",
         "dry_run": False,
-        "created_tables": created_tables
+        "statement_ids": statement_ids
     }

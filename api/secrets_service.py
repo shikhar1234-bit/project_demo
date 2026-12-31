@@ -105,9 +105,11 @@ def get_databricks_config():
 
         secret = os.environ
 
+    # Service principal (OAuth machine-to-machine) credentials
     config = {
         "host": secret.get("DATABRICKS_HOST"),
-        "token": secret.get("DATABRICKS_TOKEN"),
+        "client_id": secret.get("DATABRICKS_CLIENT_ID"),
+        "client_secret": secret.get("DATABRICKS_CLIENT_SECRET"),
         "warehouse_id": secret.get("DATABRICKS_WAREHOUSE_ID")
     }
 
