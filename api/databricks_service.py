@@ -18,7 +18,9 @@ DRY_RUN = os.getenv("DRY_RUN", "false").lower() == "true"
 STATEMENTS_API = "/api/2.0/sql/statements"
 
 POLL_SECONDS = 5
-MAX_WAIT_SECONDS = 600
+
+# Per statement; 3 statements x 180s stays inside the CD wait (12.5 min)
+MAX_WAIT_SECONDS = 180
 
 # Where the Iceberg tables live (the SQL file itself is never changed)
 TARGET_CATALOG = os.getenv("TARGET_CATALOG", "statestreet_poc_s3")
