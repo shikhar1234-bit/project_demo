@@ -1,0 +1,121 @@
+{
+    "spec_version": "1.0",
+    "id": "bankin.customers",
+    "version": "1.0.0",
+    "status": "active",
+    "engine": "databricks",
+    "ownership": {
+        "contact": "banking-team@example.org"
+    },
+    "source": {
+        "origin": {
+            "system": "vendor_y",
+            "schema": "banking",
+            "table": "customers"
+        },
+        "current": {
+            "type": "s3",
+            "load": "full",
+            "connection": "landing_s3",
+            "config": {
+                "path": "banking/customers/",
+                "file_pattern": "customers_*.csv",
+                "version_pattern": "_v(\\d+)\\.csv$",
+                "format": "csv",
+                "header": true
+            }
+        }
+    },
+    "source_schema": {
+        "columns": [
+            {
+                "name": "customer_id",
+                "type": "BIGINT",
+                "required": true
+            },
+            {
+                "name": "customer_name",
+                "type": "STRING",
+                "required": true
+            },
+            {
+                "name": "city",
+                "type": "STRING",
+                "required": false
+            },
+            {
+                "name": "account_balance",
+                "type": "DECIMAL(18,2)",
+                "required": true
+            },
+            {
+                "name": "created_date",
+                "type": "DATE",
+                "required": true
+            }
+        ]
+    },
+    "curated_schema": {
+        "columns": [
+            {
+                "name": "customer_id",
+                "type": "BIGINT",
+                "from": [
+                    "customer_id"
+                ]
+            },
+            {
+                "name": "customer_name",
+                "type": "STRING",
+                "from": [
+                    "customer_name"
+                ]
+            },
+            {
+                "name": "city",
+                "type": "STRING",
+                "from": [
+                    "city"
+                ]
+            },
+            {
+                "name": "account_balance",
+                "type": "DECIMAL(18,2)",
+                "from": [
+                    "account_balance"
+                ]
+            },
+            {
+                "name": "created_date",
+                "type": "DATE",
+                "from": [
+                    "created_date"
+                ]
+            }
+        ]
+    },
+    "quality": {
+        "stage": "curated",
+        "rules": [],
+        "quarantine_limit": {
+            "max_percent": 1,
+            "on_breach": "fail"
+        }
+    },
+    "write": {
+        "stage": "curated",
+        "type": "overwrite",
+        "config": {}
+    },
+    "targets": [
+        {
+            "stage": "curated",
+            "type": "databricks_iceberg",
+            "table": "banking.banking_bronze.customers",
+            "config": {}
+        }
+    ],
+    "run": {
+        "group": "banking_files_daily"
+    }
+}
