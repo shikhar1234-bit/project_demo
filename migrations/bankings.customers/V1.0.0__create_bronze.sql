@@ -1,0 +1,33 @@
+CREATE TABLE IF NOT EXISTS `banking`.`banking_bronze_raw`.`customers` (
+    `_ingested_at` TIMESTAMP,
+    `_run_id` STRING,
+    `_contract_version` STRING,
+    `_feed_type` STRING,
+    `_transport_meta` MAP<STRING, STRING>,
+    `_raw_payload` STRING
+)
+USING ICEBERG;
+
+CREATE TABLE IF NOT EXISTS `banking`.`banking_bronze`.`customers` (
+    `customer_id` BIGINT,
+    `customer_name` STRING,
+    `city` STRING,
+    `account_balance` DECIMAL(18,2),
+    `created_date` DATE,
+    `_updated_at` TIMESTAMP,
+    `_run_id` STRING,
+    `_contract_version` STRING
+)
+USING ICEBERG;
+
+CREATE TABLE IF NOT EXISTS `banking`.`banking_bronze_quarantine`.`customers` (
+    `_quarantined_at` TIMESTAMP,
+    `_run_id` STRING,
+    `_contract_version` STRING,
+    `_rule_id` STRING,
+    `_reason` STRING,
+    `_raw_ingested_at` TIMESTAMP,
+    `_transport_meta` MAP<STRING, STRING>,
+    `_raw_payload` STRING
+)
+USING ICEBERG;
